@@ -100,9 +100,19 @@ class SublayerConnection(nn.Module):
             nn.Linear(size, 3 * size, bias=True)
         )
 
-    def forward(self, x, sublayer,c):
-        shift, scale, gate= self.adaLN_modulation(c).chunk(3, dim=2)        
-        return x + gate * self.dropout(sublayer(modulate(self.norm(x), shift, scale)))
+    def forward(self, x, sublayer, c, hypotheses=None):
+        shift, scale, gate = self.adaLN_modulation(c).chunk(3, dim=-1)
+        if hypotheses is None:
+            return x + gate * self.dropout(sublayer(modulate(self.norm(x), shift, scale)))
+
+        # c: (B, F, J, C); all H hypotheses share the same condition.
+        # Compute AdaLN only once per input joint, not H times.
+        b, f, j, d = c.shape
+        normalized = self.norm(x).reshape(b, hypotheses, f, j, d)
+        modulated = modulate(normalized, shift[:, None], scale[:, None])
+        residual = self.dropout(sublayer(modulated.reshape_as(x)))
+        residual = residual.reshape(b, hypotheses, f, j, d)
+        return x + (gate[:, None] * residual).reshape_as(x)
 
 
 class GraAttenLayer(nn.Module):
@@ -115,9 +125,9 @@ class GraAttenLayer(nn.Module):
         self.sublayer = clones(SublayerConnection(size, dropout), 2)
         self.size = size
 
-    def forward(self, x, mask,c):
-        x = self.sublayer[0](x, lambda x: self.self_attn(x, x, x, mask),c)
-        return self.sublayer[1](x, self.feed_forward,c)
+    def forward(self, x, mask, c, hypotheses=None):
+        x = self.sublayer[0](x, lambda x: self.self_attn(x, x, x, mask), c, hypotheses)
+        return self.sublayer[1](x, self.feed_forward, c, hypotheses)
 
 
 def attention(Q, K, V, mask=None, dropout=None):
@@ -201,10 +211,11 @@ class LAM_Gconv(nn.Module):
         L = D_hat.view(batch, N, 1) * A_hat * D_hat.view(batch, 1, N)
         return L
 
-    def forward(self, X, A):
-        batch = X.size(0)
-        A_hat = A.unsqueeze(0).repeat(batch, 1, 1)
-        X = self.fc(torch.bmm(self.laplacian_batch(A_hat), X))
+    def forward(self, X, A, laplacian=None):
+        if laplacian is None:
+            laplacian = self.laplacian_batch(A[None])[0]
+        # Same adjacency for every pose: broadcast instead of repeat.
+        X = self.fc(torch.matmul(laplacian, X))
         if self.activation is not None:
             X = self.activation(X)
         return X
@@ -234,8 +245,9 @@ class GraphNet(nn.Module):
         self.gconv2 = LAM_Gconv(in_features * 2, out_features, activation=None)
 
     def forward(self, X):
-        X_0 = self.gconv1(X, self.A_hat)
-        X_1 = self.gconv2(X_0, self.A_hat)
+        laplacian = self.gconv1.laplacian_batch(self.A_hat[None])[0]
+        X_0 = self.gconv1(X, self.A_hat, laplacian=laplacian)
+        X_1 = self.gconv2(X_0, self.A_hat, laplacian=laplacian)
         return X_1
     
     
@@ -263,10 +275,10 @@ class GraFormer(nn.Module):
         self.n_layers = num_layers
         self.is_train = is_train
         
-        self.adj = adj_mx_from_edges(num_pts=17, edges=edges, sparse=False)
-        
-        self.src_mask = torch.tensor([[[True, True, True, True, True, True, True, True, True, True,
-                                True, True, True, True, True, True, True]]]).cuda()
+        self.register_buffer("adj", adj_mx_from_edges(num_pts=17, edges=edges, sparse=False),
+                             persistent=False)
+        # The original attention mask allows every joint. Keep it off the hot path.
+        self.src_mask = None
 
 
         _gconv_input = ChebConv(in_c=6, out_c=hid_dim, K=2)
@@ -297,67 +309,47 @@ class GraFormer(nn.Module):
 
         self.gconv_input = _gconv_input
         self.gconv_cond = _gconv_cond
+        # All ChebConv layers here have K=2 and use the same normalized graph.
+        self.register_buffer("cheb_polynomial", self.gconv_input.cheb_polynomial(
+            ChebConv.get_laplacian(self.adj, self.gconv_input.normalize)), persistent=False)
         self.gconv_layers = nn.ModuleList(_gconv_layers)
         self.atten_layers = nn.ModuleList(_attention_layer)
         
         self.gconv_output = ChebConv(in_c=dim_model, out_c=3, K=2)
         self.fusion = refine(3)
 
-    def forward(self, x_2d, x_3d,x_pred, t, cam=None):
+    def prepare_condition(self, x_2d):
+        """Encode once per input; the caller may reuse it throughout sampling."""
+        b, f, j, _ = x_2d.shape
+        return self.gconv_cond(x_2d.reshape(-1, j, 2), self.adj,
+                               polynomial=self.cheb_polynomial).reshape(b, f, j, -1)
+
+    def forward(self, x_2d, x_3d, x_pred, t, cam=None, cond_embed=None):
+        if cond_embed is None:
+            cond_embed = self.prepare_condition(x_2d)
+        time_embed = self.time_mlp(t)[:, None, None, :]
+        c = time_embed + cond_embed
+
         if self.is_train:
             x = torch.cat((x_pred, x_3d), dim=-1)
             B, F, J, _ = x.shape
             x = x.reshape(-1, J, 6)
-            BF = x.shape[0]
-            x = self.gconv_input(x, self.adj)
-            _, J, C = x.shape
-            
-            time_embed = self.time_mlp(t)[:, None, None, :].repeat(1,F,J,1)
-            x_2d = x_2d.reshape(-1, J, 2)
-            cond_embed = self.gconv_cond(x_2d,self.adj).reshape(B, F, J, C)
-            c = time_embed + cond_embed    
-            c = c.reshape(BF,J,C)
+            c = c.reshape(B * F, J, -1)
+            H = None
         else:
-            x_2d_h = x_2d[:,None].repeat(1,x_3d.shape[1],1,1,1)
-            
-            if x_pred.shape != x_3d.shape:
-                x_pred_h = x_pred[:,None].repeat(1,x_3d.shape[1],1,1,1)
-            else:
-                x_pred_h = x_pred
-            x = torch.cat((x_pred_h, x_3d), dim=-1)
-            B, H, F, J, _ = x.shape
-            x = x.reshape(-1, J, 6)
-            BHF = x.shape[0]
-            
-            x = self.gconv_input(x, self.adj)
-            _, J, C = x.shape
-            
-            time_embed = self.time_mlp(t)[:, None, None, None, :].repeat(1, H, F, J, 1)
-            x_2d_h = x_2d_h.reshape(-1, J, 2)
-            cond_embed = self.gconv_cond(x_2d_h,self.adj).reshape(B, H, F, J, C)
-            c = time_embed + cond_embed
-            c = c.reshape(BHF,J,C)
-            
-            
+            B, H, F, J, _ = x_3d.shape
+            x_pred_h = x_pred if x_pred.shape == x_3d.shape else x_pred[:, None].expand_as(x_3d)
+            x = torch.cat((x_pred_h, x_3d), dim=-1).reshape(-1, J, 6)
+
+        x = self.gconv_input(x, self.adj, polynomial=self.cheb_polynomial)
         for i in range(self.n_layers):
-            x = self.atten_layers[i](x, self.src_mask,c)
-            x = self.gconv_layers[i](x)
+            x = self.atten_layers[i](x, self.src_mask, c, hypotheses=H)
+            x = self.gconv_layers[i](x, polynomial=self.cheb_polynomial)
 
-        x = self.gconv_output(x, self.adj)
+        x = self.gconv_output(x, self.adj, polynomial=self.cheb_polynomial)
         if self.is_train:
-            x = x.reshape(B, F, J, -1)
-            x_pred = x_pred.reshape(B, F, J, -1)
-            x = self.fusion(x,x_pred)
-            return x
-        else:
-            x = x.reshape(B*H, F, J, -1)
-            if x_pred.shape != x_3d.shape:
-                x_pred = x_pred.reshape(B, F, J, -1).unsqueeze(1).repeat(1, H, 1, 1, 1).reshape(B*H, F, J, -1)
-            else:
-                x_pred = x_pred.reshape(B*H, F, J, -1)
-            
-            x = self.fusion(x,x_pred).reshape(B,H, F, J, -1)
-            
-            return x
+            return self.fusion(x.reshape(B, F, J, -1), x_pred.reshape(B, F, J, -1))
 
-
+        x = self.fusion(x.reshape(B * H, F, J, -1),
+                        x_pred_h.reshape(B * H, F, J, -1))
+        return x.reshape(B, H, F, J, -1)

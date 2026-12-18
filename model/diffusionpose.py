@@ -9,6 +9,7 @@ import math
 import random
 from typing import List
 from collections import namedtuple
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -79,9 +80,16 @@ class DRPose(nn.Module):
         #self.num_timesteps_eval = int(timesteps_eval)
 
         self.sampling_timesteps = default(sampling_timesteps, timesteps)
-        assert self.sampling_timesteps <= timesteps
+        if not 1 <= self.sampling_timesteps <= timesteps:
+            raise ValueError("sampling_timesteps must be between 1 and timestep")
+        if num_proposals < 1:
+            raise ValueError("num_proposals must be positive")
         self.is_ddim_sampling = self.sampling_timesteps < timesteps
-        self.ddim_sampling_eta = 1.
+        self.ddim_sampling_eta = getattr(args, "ddim_eta", 1.0)
+        if not 0 <= self.ddim_sampling_eta <= 1:
+            raise ValueError("ddim_eta must be between 0 and 1")
+        self.final_only = getattr(args, "diffusion_final_only", False)
+        self.diffusion_amp = getattr(args, "diffusion_amp", False)
         self.self_condition = False
         self.scale = args.scale
         self.box_renewal = True
@@ -127,138 +135,113 @@ class DRPose(nn.Module):
         
         
     def predict_noise_from_start(self, x_t, t, x0):
-        return (
-                (extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t - x0) /
-                extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape)
-        )
+        # Schedule buffers are float64, but pose tensors are normally float32.
+        # Form the scalar coefficients in float64, then cast *before* the
+        # pose-sized arithmetic to avoid promoting all B*H*F*J values to FP64.
+        recip = extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape)
+        recipm1 = extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape)
+        return (recip / recipm1).to(x_t.dtype) * x_t - recipm1.reciprocal().to(x_t.dtype) * x0
 
-    def model_predictions(self, x, inputs_2d, x_pred, t, cam = None):
-        x_t = torch.clamp(x, min=-1.1 * self.scale, max=1.1*self.scale)
-        x_t = x_t / self.scale
-        
-        pred_pose = self.pose_estimator(inputs_2d, x_t,x_pred, t,cam)
+    def _autocast(self, device):
+        # Keep DDIM state and posterior arithmetic outside mixed precision.
+        if self.diffusion_amp:
+            if device.type != "cuda" or not torch.cuda.is_bf16_supported():
+                raise RuntimeError("--diffusion_amp requires a CUDA GPU with BF16 support")
+            return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        return nullcontext()
 
-        x_start = pred_pose
-        x_start = x_start * self.scale
-        x_start = torch.clamp(x_start, min=-1.1 * self.scale, max=1.1*self.scale)
-        pred_noise = self.predict_noise_from_start(x, t, x_start)
-
+    def model_predictions(self, x, inputs_2d, x_pred, t, cam=None, cond_embed=None, predict_noise=True):
+        x_t = torch.clamp(x, min=-1.1 * self.scale, max=1.1 * self.scale) / self.scale
+        with self._autocast(x.device):
+            pred_pose = self.pose_estimator(inputs_2d, x_t, x_pred, t, cam, cond_embed=cond_embed)
+        x_start = torch.clamp(pred_pose.to(x.dtype) * self.scale,
+                              min=-1.1 * self.scale, max=1.1 * self.scale)
+        pred_noise = self.predict_noise_from_start(x, t, x_start) if predict_noise else None
         return ModelPrediction(pred_noise, x_start)
 
-    def model_predictions_fliping(self, x, inputs_2d, inputs_2d_flip, x_pred, x_pred_flip, t, cam = None):
-        x_t = torch.clamp(x, min=-1.1 * self.scale, max=1.1*self.scale)
-        x_t = x_t / self.scale
+    def model_predictions_fliping(self, x, inputs_2d, inputs_2d_flip, x_pred,
+                                  x_pred_flip, t, cam=None, cond_embed=None, cond_embed_flip=None, predict_noise=True):
+        x_t = torch.clamp(x, min=-1.1 * self.scale, max=1.1 * self.scale) / self.scale
         x_t_flip = x_t.clone()
-        x_t_flip[:, :, :, :, 0] *= -1
+        x_t_flip[..., 0] *= -1
         x_t_flip[:, :, :, self.joints_left + self.joints_right] = x_t_flip[:, :, :,
-                                                                        self.joints_right + self.joints_left]
-
-        pred_pose = self.pose_estimator(inputs_2d, x_t,x_pred, t, cam)
-        pred_pose_flip = self.pose_estimator(inputs_2d_flip, x_t_flip,x_pred_flip, t, cam)
-
-        pred_pose_flip[:, :, :, :, 0] *= -1
-        pred_pose_flip[:, :, :, self.joints_left + self.joints_right] = pred_pose_flip[:, :, :,
                                                                       self.joints_right + self.joints_left]
-        pred_pose = (pred_pose + pred_pose_flip) / 2
 
-        x_start = pred_pose
-        x_start = x_start * self.scale
-        x_start = torch.clamp(x_start, min=-1.1 * self.scale, max=1.1*self.scale)
-        pred_noise = self.predict_noise_from_start(x, t, x_start)
-        pred_noise = pred_noise.float()
-
+        with self._autocast(x.device):
+            pred_pose = self.pose_estimator(inputs_2d, x_t, x_pred, t, cam, cond_embed=cond_embed)
+            pred_pose_flip = self.pose_estimator(inputs_2d_flip, x_t_flip, x_pred_flip, t, cam,
+                                                  cond_embed=cond_embed_flip)
+        pred_pose_flip[..., 0] *= -1
+        pred_pose_flip[:, :, :, self.joints_left + self.joints_right] = pred_pose_flip[:, :, :,
+                                                                       self.joints_right + self.joints_left]
+        pred_pose = (pred_pose.to(x.dtype) + pred_pose_flip.to(x.dtype)) / 2
+        x_start = torch.clamp(pred_pose * self.scale, min=-1.1 * self.scale, max=1.1 * self.scale)
+        pred_noise = self.predict_noise_from_start(x, t, x_start) if predict_noise else None
         return ModelPrediction(pred_noise, x_start)
 
     @torch.no_grad()
-    def ddim_sample(self, inputs_2d, inputs_3d, clip_denoised=True, do_postprocess=True, cam = None):
+    def _ddim_sample(self, inputs_2d, input_2d_flip=None, cam=None):
         batch = inputs_2d.shape[0]
+        device = inputs_2d.device
         shape = (batch, self.num_proposals, self.frames, 17, 3)
-        total_timesteps, sampling_timesteps, eta, objective = self.num_timesteps, self.sampling_timesteps, self.ddim_sampling_eta, self.objective
+        eta = self.ddim_sampling_eta
 
-        # [-1, 0, 1, 2, ..., T-1] when sampling_timesteps == total_timesteps
-        times = torch.linspace(-1, total_timesteps - 1, steps=sampling_timesteps + 1)
-        times = list(reversed(times.int().tolist()))
-        time_pairs = list(zip(times[:-1], times[1:]))  # [(T-1, T-2), (T-2, T-3), ..., (1, 0), (0, -1)]
+        # Preserve the original uniform integer timestep schedule.
+        times = list(reversed(torch.linspace(-1, self.num_timesteps - 1,
+                                             steps=self.sampling_timesteps + 1).int().tolist()))
+        time_pairs = list(zip(times[:-1], times[1:]))
+        schedule = torch.tensor(times[:-1], device=device, dtype=torch.long)
+        # All transition coefficients are independent of poses and hypotheses.
+        # Exclude the terminal t_next=-1 transition from coefficient computation.
+        alphas = self.alphas_cumprod[schedule[:-1]]
+        next_alphas = self.alphas_cumprod[schedule[1:]]
+        sigmas = eta * ((1 - alphas / next_alphas) * (1 - next_alphas) / (1 - alphas)).sqrt()
+        cs = (1 - next_alphas - sigmas ** 2).clamp_min(0).sqrt()
+        sqrt_next_alphas = next_alphas.sqrt()
 
-        img = torch.randn(shape, device=self.device)
-
-        ensemble_score, ensemble_label, ensemble_coord = [], [], []
-        x_start = None
-        preds_all=[]
+        img = torch.randn(shape, device=device, dtype=inputs_2d.dtype)
         x_pred = self.encoder_feat(inputs_2d)
-        for time, time_next in time_pairs:
-            time_cond = torch.full((batch,), time, device=self.device, dtype=torch.long)
-            #self_cond = x_start if self.self_condition else None
-            
-            preds = self.model_predictions(img, inputs_2d, x_pred, time_cond,cam)
-            pred_noise, x_start = preds.pred_noise, preds.pred_x_start
-            preds_all.append(x_start)
-            # x_pred = x_start
+        x_pred_flip = self.encoder_feat(input_2d_flip) if input_2d_flip is not None else None
+        with self._autocast(device):
+            cond_embed = self.pose_estimator.prepare_condition(inputs_2d)
+            cond_embed_flip = (self.pose_estimator.prepare_condition(input_2d_flip)
+                               if input_2d_flip is not None else None)
 
+        preds_all = []
+        for i, (_, time_next) in enumerate(time_pairs):
+            time_cond = schedule[i].expand(batch)
+            if input_2d_flip is None:
+                preds = self.model_predictions(img, inputs_2d, x_pred, time_cond, cam,
+                                               cond_embed=cond_embed, predict_noise=time_next >= 0)
+            else:
+                preds = self.model_predictions_fliping(
+                    img, inputs_2d, input_2d_flip, x_pred, x_pred_flip, time_cond, cam,
+                    cond_embed=cond_embed, cond_embed_flip=cond_embed_flip, predict_noise=time_next >= 0)
+
+            x_start = preds.pred_x_start
+            if not self.final_only:
+                preds_all.append(x_start)
             if time_next < 0:
-                img = x_start
-                continue
+                break
 
-            alpha = self.alphas_cumprod[time]
-            alpha_next = self.alphas_cumprod[time_next]
+            img = x_start * sqrt_next_alphas[i] + cs[i] * preds.pred_noise
+            if eta != 0:
+                img = img + sigmas[i] * torch.randn_like(img)
 
-            sigma = eta * ((1 - alpha / alpha_next) * (1 - alpha_next) / (1 - alpha)).sqrt()
-            c = (1 - alpha_next - sigma ** 2).sqrt()
-
-            noise = torch.randn_like(img)
-
-            img = x_start * alpha_next.sqrt() + \
-                  c * pred_noise + \
-                  sigma * noise
-
-        return preds_all
+        # Always return (B, K, H, F, J, 3), including the non-flip path.
+        # Final-only mode deliberately returns K=1 to avoid storing trajectories.
+        return x_start.unsqueeze(1) if self.final_only else torch.stack(preds_all, dim=1)
 
     @torch.no_grad()
-    def ddim_sample_flip(self, inputs_2d, inputs_3d, clip_denoised=True, do_postprocess=True, input_2d_flip=None, cam = None, mode='mean'):
-        batch = inputs_2d.shape[0]
-        shape = (batch, self.num_proposals, self.frames, 17, 3)
-        total_timesteps, sampling_timesteps, eta, objective = self.num_timesteps, self.sampling_timesteps, self.ddim_sampling_eta, self.objective
+    def ddim_sample(self, inputs_2d, inputs_3d, clip_denoised=True, do_postprocess=True, cam=None):
+        return self._ddim_sample(inputs_2d, cam=cam)
 
-        # [-1, 0, 1, 2, ..., T-1] when sampling_timesteps == total_timesteps
-        times = torch.linspace(-1, total_timesteps - 1, steps=sampling_timesteps + 1)
-        times = list(reversed(times.int().tolist()))
-        time_pairs = list(zip(times[:-1], times[1:]))  # [(T-1, T-2), (T-2, T-3), ..., (1, 0), (0, -1)]
-
-        img = torch.randn(shape, device='cuda')
-
-        x_start = None
-        preds_all = []
-        x_pred = self.encoder_feat(inputs_2d)
-        x_pred_flip = self.encoder_feat(input_2d_flip)
-        for time, time_next in time_pairs:
-            time_cond = torch.full((batch,), time, dtype=torch.long).cuda()
-            # self_cond = x_start if self.self_condition else None
-
-            #print("%d/%d" % (time, total_timesteps))
-
-            preds = self.model_predictions_fliping(img, inputs_2d, input_2d_flip,x_pred,x_pred_flip, time_cond, cam)
-            pred_noise, x_start = preds.pred_noise, preds.pred_x_start
-
-            preds_all.append(x_start)
-            
-
-            if time_next < 0:
-                img = x_start
-                continue
-
-            alpha = self.alphas_cumprod[time]
-            alpha_next = self.alphas_cumprod[time_next]
-
-            sigma = eta * ((1 - alpha / alpha_next) * (1 - alpha_next) / (1 - alpha)).sqrt()
-            c = (1 - alpha_next - sigma ** 2).sqrt()
-
-            noise = torch.randn_like(img)
-
-            img = x_start * alpha_next.sqrt() + \
-                  c * pred_noise + \
-                  sigma * noise
-
-        return torch.stack(preds_all, dim=1)
+    @torch.no_grad()
+    def ddim_sample_flip(self, inputs_2d, inputs_3d, clip_denoised=True, do_postprocess=True,
+                         input_2d_flip=None, cam=None, mode='mean'):
+        if input_2d_flip is None:
+            raise ValueError("Flip augmentation requires input_2d_flip")
+        return self._ddim_sample(inputs_2d, input_2d_flip=input_2d_flip, cam=cam)
 
 
     # forward diffusion
@@ -324,5 +307,6 @@ class DRPose(nn.Module):
             ts.append(d_t)
 
         return torch.stack(diffused_poses), torch.stack(noises), torch.stack(ts)
+
 
 

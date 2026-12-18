@@ -46,7 +46,17 @@ class opts():
         self.parser.add_argument('-previous_name', type=str, default='')
         self.parser.add_argument('-scale', default=1.0, type=float, help='the scale of SNR')
         self.parser.add_argument('--timestep', type=int, default=1000)#1000
-        self.parser.add_argument('--samplimg_timestep', type=int, default=1)
+        self.parser.add_argument('--samplimg_timestep', '--sampling_timesteps', type=int, default=1)
+        self.parser.add_argument('--ddim_eta', type=float, default=1.0,
+                                 help='DDIM stochasticity; 0 is deterministic conditional on initial noise')
+        self.parser.add_argument('--no_flip', action='store_true',
+                                 help='disable denoiser flip TTA (changes accuracy)')
+        self.parser.add_argument('--diffusion_final_only', action='store_true',
+                                 help='retain final denoising step only (changes evaluation protocol)')
+        self.parser.add_argument('--diffusion_amp', action='store_true',
+                                 help='use BF16 autocast for diffusion denoiser on supported CUDA GPUs')
+        self.parser.add_argument('--profile_diffusion', action='store_true',
+                                 help='synchronize and report model inference versus metric time')
         self.parser.add_argument('--num_proposals', type=int, default=1)
         self.parser.add_argument('-n', '--exp_name', type=str, default='model')
         self.parser.add_argument('--init_model', type=str, default='dcgct')
@@ -62,6 +72,15 @@ class opts():
 
         if self.opt.test:
             self.opt.train = 0
+        self.opt.test_time_augmentation = not self.opt.no_flip
+        if self.opt.no_flip:
+            self.opt.test_augmentation = False
+        if not 1 <= self.opt.samplimg_timestep <= self.opt.timestep:
+            self.parser.error('--sampling_timesteps must be in [1, --timestep]')
+        if self.opt.num_proposals < 1:
+            self.parser.error('--num_proposals must be positive')
+        if not 0 <= self.opt.ddim_eta <= 1:
+            self.parser.error('--ddim_eta must be in [0, 1]')
             
         self.opt.pad = (self.opt.frames-1) // 2
 
@@ -95,3 +114,4 @@ class opts():
 
 
         
+

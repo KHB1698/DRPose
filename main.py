@@ -39,6 +39,9 @@ def step(split, opt, actions, dataLoader, model, optimizer=None, epoch=None):
     else:
         model.eval()
 
+    profile_diffusion = split == 'test' and opt.profile_diffusion
+    inference_seconds = metric_seconds = 0.0
+    profiled_frames = 0
     for i, data in enumerate(tqdm(dataLoader, 0,ncols=80)):
         batch_cam, gt_3D, input_2D, action, subject, scale, bb_box, cam_ind = data
         [input_2D, gt_3D, batch_cam, scale, bb_box] = get_varialbe(split, [input_2D, gt_3D, batch_cam, scale, bb_box])
@@ -51,9 +54,21 @@ def step(split, opt, actions, dataLoader, model, optimizer=None, epoch=None):
         if split =='train':
             output_3D = model(input_2D,out_target) 
         else:
-            input_2D_non_flip = input_2D[:, 0]
-            input_2D_flip = input_2D[:, 1]
-            output_3D = model(input_2D_non_flip,out_target,input_2D_flip) 
+            if opt.test_time_augmentation:
+                input_2D_non_flip = input_2D[:, 0]
+                input_2D_flip = input_2D[:, 1]
+            else:
+                input_2D_non_flip = input_2D
+                input_2D_flip = None
+            if profile_diffusion:
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+            output_3D = model(input_2D_non_flip, out_target, input_2D_flip)
+            if profile_diffusion:
+                torch.cuda.synchronize()
+                inference_seconds += time.perf_counter() - start
+                profiled_frames += input_2D_non_flip.shape[0]
+                metric_start = time.perf_counter()
 
         if split == 'train':
             w_mpjpe = torch.tensor([1, 1, 2.5, 2.5, 1, 2.5, 2.5, 1, 1, 1, 1.5, 1.5, 4, 4, 1.5, 4, 4]).cuda()
@@ -85,6 +100,16 @@ def step(split, opt, actions, dataLoader, model, optimizer=None, epoch=None):
                 action_error_sum_p_best = test_calculation_diffu(output_3D, out_target, action, action_error_sum_p_best, opt.dataset, subject, opt.train, mode = 'p_best')
                 action_error_sum_j_avg = test_calculation_diffu(output_3D, out_target, action, action_error_sum_j_avg, opt.dataset, subject, opt.train, mode = 'j_avg',reproject_2d=reproject_2d, input_2D=input_2D_non_flip)
                 action_error_sum_j_best = test_calculation_diffu(output_3D, out_target, action, action_error_sum_j_best, opt.dataset, subject, opt.train, mode = 'j_best')
+            if profile_diffusion:
+                torch.cuda.synchronize()
+                metric_seconds += time.perf_counter() - metric_start
+
+    if profile_diffusion and profiled_frames:
+        message = (f"Profile: model={inference_seconds:.3f}s metrics={metric_seconds:.3f}s "
+                   f"poses={profiled_frames} model_ms/pose={1000*inference_seconds/profiled_frames:.3f} "
+                   f"model_poses/s={profiled_frames/inference_seconds:.2f}")
+        print(message)
+        logging.info(message)
 
     if split == 'train':
         return loss_all['loss'].avg
@@ -220,6 +245,7 @@ if __name__ == '__main__':
                 lr *= opt.lr_decay
 
     print(opt.checkpoint)
+
 
 
 
