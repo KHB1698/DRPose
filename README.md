@@ -81,7 +81,7 @@ To test on Human3.6M on single frame, run:
 ```
 python main.py --test --previous_dir 'checkpoint/pretrained/cpn_dcgct_4794' --init_model 'dcgct' -k cpn_ft_h36m_dbb --samplimg_timestep 2 --num_proposals 2
 ```
-You can balance efficiency and accuracy by adjusting `--num_proposals` (number of hypotheses) and `--sampling_timesteps` (number of iterations).
+You can balance efficiency and accuracy by adjusting `--num_proposals` (number of hypotheses) and `--sampling_timesteps` (number of iterations). See [diffusion performance notes](PERFORMANCE.md) for profiling, acceleration options, and regression tests.
 
 The results are saved in the './output' directory. In the results, `p_avg` and `p_best` are evaluation metrics related to pose-level, while `j_avg` and `j_best` are evaluation metrics related to joint-level. For more details, please refer to [D3DP](https://github.com/paTRICK-swk/D3DP).
 
@@ -126,3 +126,4 @@ Our code is extended from the following repositories. We thank the authors for r
 - [GraFormer](https://github.com/Graformer/GraFormer)
 - [DC-GCT](https://github.com/KHB1698/DC-GCT)
 - [HTNet](https://github.com/vefalun/HTNet/tree/main)
+

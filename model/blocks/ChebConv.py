@@ -71,19 +71,25 @@ class ChebConv(nn.Module):
 
         self.K = K + 1
 
-    def forward(self, inputs, graph):
+    def forward(self, inputs, graph, polynomial=None):
         """
         :param inputs: the input data, [B, N, C]
         :param graph: the graph structure, [N, N]
         :return: convolution result, [B, N, D]
         """
-        L = ChebConv.get_laplacian(graph, self.normalize)  # [N, N]
-        mul_L = self.cheb_polynomial(L).unsqueeze(1).cuda()   # [K, 1, N, N]
+        # DRPose uses one fixed graph for all layers and denoising steps.
+        # Other callers may still supply a dynamic graph.
+        if polynomial is None:
+            L = self.get_laplacian(graph, self.normalize)
+            polynomial = self.cheb_polynomial(L)
+        mul_L = polynomial.to(device=inputs.device).unsqueeze(1)
 
         result = torch.matmul(mul_L, inputs)  # [K, B, N, C]
 
         result = torch.matmul(result, self.weight)  # [K, B, N, D]
-        result = torch.sum(result, dim=0) + self.bias  # [B, N, D]
+        result = torch.sum(result, dim=0)
+        if self.bias is not None:
+            result = result + self.bias
 
         return result
 
@@ -142,8 +148,8 @@ class _GraphConv(nn.Module):
         else:
             self.dropout = None
 
-    def forward(self, x, adj):
-        x = self.gconv(x, adj)
+    def forward(self, x, adj, polynomial=None):
+        x = self.gconv(x, adj, polynomial=polynomial)
         if self.dropout is not None:
             x = self.dropout(self.relu(x))
 
@@ -158,10 +164,10 @@ class _ResChebGC(nn.Module):
         self.gconv1 = _GraphConv(input_dim, hid_dim, p_dropout)
         self.gconv2 = _GraphConv(hid_dim, output_dim, p_dropout)
 
-    def forward(self, x):
+    def forward(self, x, polynomial=None):
         residual = x
-        out = self.gconv1(x, self.adj)
-        out = self.gconv2(out, self.adj)
+        out = self.gconv1(x, self.adj, polynomial=polynomial)
+        out = self.gconv2(out, self.adj, polynomial=polynomial)
         return residual + out
 
 
@@ -176,5 +182,6 @@ class ChebNet(nn.Module):
         out = self.gconv1(x, self.adj)
         out = self.gconv2(out, self.adj)
         return out
+
 
 
